@@ -11,12 +11,13 @@ from itertools import dropwhile, takewhile
 from core.plugin import BasePlugin, Priority, logger, on
 from core.chat.message_elements import At, Text
 
-from .ledger import Ledger, Rejected
+from .ledger import EvidenceError, Ledger, Rejected
 from .limits import MAX_EXACT_INTEGER, LimitConfigError, Limits
 from .platform_client import Platform, PlatformError, configured_key
 
 
 STATES = {'pending':'核对中', 'paid':'已到账', 'failed':'失败', 'expired':'已过期', 'cancelled':'平台已关闭'}
+PAYMENT_METHODS = {'wechat': '微信', 'alipay': '支付宝'}
 HELP = '用法：/充值 1（正整数元）、/充值 状态、/充值 帮助，指令前可选 @机器人。二维码只私发，有效期 15 分钟；平台确认上一单结束后才可再发起。'
 NO_CHAT = '未能私聊联系你，未创建支付单。请从本群点开机器人的临时私聊，发一句普通消息后再试。'
 
@@ -65,6 +66,7 @@ class DeepSeekRecharge(BasePlugin):
         except LimitConfigError as exc:
             self.limit_error = f'充值限额配置错误：{exc}。暂不接受新单，已有订单继续对账。'
             logger.warning('[ds-recharge] ' + self.limit_error)
+        self.poll_wakeup = asyncio.Event()
         self.worker = asyncio.create_task(self._poll())
 
     async def terminate(self):
@@ -174,7 +176,10 @@ class DeepSeekRecharge(BasePlugin):
             if o:
                 detail = f"你的最近一单：{o['amount']} 元，{STATES[o['state']]}。"
                 if o['state'] == 'pending':
-                    detail += ' 二维码有效期 15 分钟；等待平台确认后才可再发起。'
+                    if o['platform_status'] == 'Success':
+                        detail += ' 平台已确认支付，余额证据仍在核对；请勿重复付款。'
+                    else:
+                        detail += ' 二维码有效期 15 分钟；等待平台确认后才可再发起。'
             else:
                 detail = '在本群没有你的充值记录。'
             await self._group(group,detail)
@@ -183,7 +188,10 @@ class DeepSeekRecharge(BasePlugin):
             if user not in self.admins:
                 await self._group(group,'只有管理员可以查账。')
                 return
-            result = await self._private(group,user,[self._text('\n'.join(f"{r['id'][:8]} · {r['amount']} 元 · {STATES[r['state']]}" for r in self.ledger.recent()) or '暂无记录。')])
+            lines = [f"{r['id'][:8]} · {r['amount']} 元 · {STATES[r['state']]} · "
+                     f"平台支付方式：{PAYMENT_METHODS.get(r['payment_method'], '未标明')}"
+                     for r in self.ledger.recent()]
+            result = await self._private(group, user, [self._text('\n'.join(lines) or '暂无记录。')])
             if result is None:
                 await self._group(group,'无法私发脱敏账本，请建立临时私聊，或在服务器查账。')
             return
@@ -209,6 +217,7 @@ class DeepSeekRecharge(BasePlugin):
             await self._group(group,str(e))
             return
         self.flow = asyncio.create_task(self._create(oid,group,user,amount))
+        self.flow.add_done_callback(lambda _: self.poll_wakeup.set())
 
     def _amount_rule(self):
         cap = self.limits.max_amount
@@ -266,44 +275,67 @@ class DeepSeekRecharge(BasePlugin):
                 self.ledger.mark_alerted(oid)
 
     async def _poll(self):
+        delay = 8
         while True:
+            self.poll_wakeup.clear()
             try:
-                await asyncio.sleep(30)
-                if self.flow and not self.flow.done():
+                order = self.ledger.active()
+                if order and order['phase'] != 'preflight' and not (self.flow and not self.flow.done()):
+                    status = await self._reconcile(order)
+                    delay = 8 if status else min(max(delay * 2, 15), 60)
+                    if status in {'paid', 'cancelled', 'failed'}:
+                        continue
+                else:
+                    delay = 8
+                    await self.poll_wakeup.wait()
                     continue
-                o = self.ledger.active()
-                if not o or o['phase']=='preflight':
-                    continue
-                status = 'unknown'
+            except Exception as exc:
+                logger.warning('[ds-recharge] Poll iteration failed: '+type(exc).__name__)
+                delay = min(max(delay * 2, 15), 60)
+            try:
+                await asyncio.wait_for(self.poll_wakeup.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+
+    async def _reconcile(self, o):
+        try:
+            rows = await self.platform.browser('history')
+            baseline = json.loads(o['history_before'])
+            if o['phase']=='submitting':
                 try:
-                    rows = await self.platform.browser('history')
-                    if o['phase']=='submitting':
-                        try:
-                            row = self.platform.identify(rows,json.loads(o['history_before']),o['amount'],o['expires']-900)
-                        except Exception as exc:
-                            raise PlatformError('submit_outcome_unbound') from exc
-                        self.ledger.bind(o['id'],row['id'])
-                        o['platform_id'] = row['id']
-                    else:
-                        row = self.platform.order(rows,o['platform_id'],o['amount'])
-                    status = row['status']
-                    after = None
-                    if status=='Success':
-                        self.ledger.observe(o['id'],o['platform_id'],status)
-                        after = await self.platform.balance()
-                    state = self.ledger.observe(o['id'],o['platform_id'],status,after)
-                    if state=='paid':
-                        await self._group(o['group_id'],f"{o['amount']} 元充值已到账。")
-                    elif state in {'cancelled','failed'}:
-                        await self._group(o['group_id'],f"{o['amount']} 元充值未到账，平台已结束该单。")
-                    elif time.time() > (o['expires'] or o['created'] + 900) + 120:
-                        raise PlatformError('terminal_evidence_delayed')
-                except Exception as e:
-                    reason = str(e) if isinstance(e,PlatformError) else 'reconciliation_unavailable'
-                    if (not o['alerted'] or time.time()-o['alerted']>=900) and (reason in {'login_required','submit_outcome_unbound'} or time.time()-o['created']>=120):
-                        if reason == 'login_required' and not o['alerted']:
-                            await self._group(o['group_id'], 'DeepSeek 登录态失效，本单继续锁定，已通知管理员。')
-                        await self._alert(f"{o['id'][:8]}：{reason}；继续锁定，需核对平台记录。")
-                        self.ledger.mark_alerted(o['id'])
-            except Exception as e:
-                logger.warning('[ds-recharge] Poll iteration failed: '+type(e).__name__)
+                    row = self.platform.identify(rows, baseline, o['amount'], o['expires']-900)
+                except EvidenceError as exc:
+                    raise PlatformError('submit_outcome_unbound') from exc
+                self.ledger.bind(o['id'], row['id'])
+                o['platform_id'] = row['id']
+            else:
+                row = self.platform.order(rows, o['platform_id'], o['amount'])
+            status = row['status']
+            method = row.get('method')
+            after = None
+            attributable = True
+            if status == 'Success':
+                # Store payment evidence even if the balance endpoint is temporarily unavailable.
+                self.ledger.observe(o['id'], o['platform_id'], status, method=method)
+                attributable = self.platform.isolated_balance_window(rows, baseline, o['platform_id'])
+                after = await self.platform.balance()
+            state = self.ledger.observe(o['id'], o['platform_id'], status, after, method=method, attributable=attributable)
+            if state == 'paid':
+                await self._group(o['group_id'], f"{o['amount']} 元充值已到账。")
+            elif state in {'cancelled', 'failed'}:
+                await self._group(o['group_id'], f"{o['amount']} 元充值未到账，平台已结束该单。")
+            elif not attributable:
+                raise PlatformError('balance_evidence_mixed')
+            elif status == 'Success' and time.time() - o['created'] >= 120:
+                raise PlatformError('balance_evidence_insufficient')
+            elif time.time() > (o['expires'] or o['created'] + 900) + 120:
+                raise PlatformError('terminal_evidence_delayed')
+            return state
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (PlatformError, EvidenceError)) else 'reconciliation_unavailable'
+            if (not o['alerted'] or time.time()-o['alerted']>=900) and (reason in {'login_required', 'submit_outcome_unbound'} or time.time()-o['created']>=120):
+                if reason == 'login_required' and not o['alerted']:
+                    await self._group(o['group_id'], 'DeepSeek 登录态失效，本单继续锁定，已通知管理员。')
+                await self._alert(f"{o['id'][:8]}：{reason}；继续锁定，需核对平台记录。")
+                self.ledger.mark_alerted(o['id'])
+            return None

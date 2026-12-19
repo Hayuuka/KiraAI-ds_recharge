@@ -31,7 +31,7 @@ def local_json(path, method='GET'):
 
 
 @asynccontextmanager
-async def page(url, fresh=False):
+async def page(url, fresh=False, cache_assets=False):
     pages = [p for p in await asyncio.to_thread(local_json, '/json/list') if p.get('type') == 'page']
     exact = [p for p in pages if p.get('url') == url]
     if len(exact) > 1:
@@ -57,7 +57,7 @@ async def page(url, fresh=False):
                         return reply.get('result', {})
         if fresh and exact:
             before = await evaluate(call, 'performance.timeOrigin')
-            await call('Page.reload', {'ignoreCache': True})
+            await call('Page.reload', {'ignoreCache': not cache_assets})
             for _ in range(20):
                 after = await evaluate(call, 'performance.timeOrigin')
                 if isinstance(after, (float, int)) and after != before:
@@ -98,29 +98,54 @@ const a=amount.innerText.trim();const m=a.match(/^(?:(?:CNY|RMB|[\u00a5\uffe5])\
 const key=id.innerText.trim().replace(/\s+/g,'');
 if(!/^[A-Za-z0-9_-]{6,128}$/.test(key)||!m)return null;
 const dt=created.innerText.trim();const at=/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(dt)?Date.parse(dt.replace(' ','T'))/1000:null;
-out.push({id:key,status:status.innerText.trim(),amount:m[1],created:at, wechat:/wechat/i.test(method.innerText)||!!method.querySelector('img[alt*="wechat" i]')});}
+const labels=[method.innerText,...[...method.querySelectorAll('img[alt]')].map(img=>img.alt)].join(' ');
+const wx=/wechat|weixin|\u5fae\u4fe1/i.test(labels), ali=/alipay|\u652f\u4ed8\u5b9d/i.test(labels);
+out.push({id:key,status:status.innerText.trim(),amount:m[1],created:at,method:wx===ali?null:(wx?'wechat':'alipay')});}
 if(!out.length&&!/no data|no transactions|no records/i.test(t.innerText))return null;
 return out;})()'''.replace('LOGIN', LOGIN).replace('ORIGIN_URL', json.dumps(HISTORY))
 
 
-async def history():
-    async with page(HISTORY, fresh=True) as call:
-        # Require repeated complete, identical reads to avoid loading-placeholder rows.
+# Permit reuse of static assets only when this freshly loaded document itself
+# received a full successful, same-origin transaction API response from the network.
+# If that signal changes or is missing, use the cache-bypassing full page fallback.
+FAST_HISTORY_JS = HISTORY_JS.replace("document.readyState!=='complete'", "document.readyState==='loading'").replace(
+    'const tables=',
+    "const fresh=performance.getEntriesByType('resource').some(e=>{const u=new URL(e.name);"
+    "return u.origin===location.origin&&u.pathname==='/auth-api/v0/users/get_all_invoice'"
+    "&&e.responseStatus===200&&e.encodedBodySize>0&&e.transferSize>e.encodedBodySize;});"
+    "if(!fresh)return null;const tables=", 1,
+)
+
+
+async def read_history(*, fast):
+    async with page(HISTORY, fresh=True, cache_assets=fast) as call:
         prev = None
         repeats = 0
         for _ in range(32):
-            rows = await evaluate(call, HISTORY_JS)
+            rows = await evaluate(call, FAST_HISTORY_JS if fast else HISTORY_JS)
             if isinstance(rows, dict) and rows.get('login'):
                 raise BrowserError('login_required')
-            if isinstance(rows, list):
+            if isinstance(rows, list) and (rows or not fast):
                 repeats = repeats + 1 if rows == prev else 1
                 if repeats >= (2 if rows else 5):
                     return rows
             else:
                 repeats = 0
             prev = rows
-            await asyncio.sleep(1)
+            await asyncio.sleep(.35 if fast else 1)
     raise BrowserError('history_unavailable')
+
+
+async def history():
+    try:
+        async with asyncio.timeout(8):
+            return await read_history(fast=True)
+    except BrowserError as exc:
+        if str(exc) == 'login_required':
+            raise
+    except (TimeoutError, OSError):
+        pass
+    return await read_history(fast=False)
 
 
 GUARD = (LOGIN + 'if(login())return {login:true};if(location.href!==' + json.dumps(TOPUP) + ')return null;')

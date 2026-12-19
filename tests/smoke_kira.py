@@ -46,12 +46,15 @@ class SimulatedOneBot:
 
 class SimulatedPlatform:
     identify = staticmethod(Platform.identify)
+    order = staticmethod(Platform.order)
+    isolated_balance_window = staticmethod(Platform.isolated_balance_window)
 
     def __init__(self):
         self.ops = []
+        self.paid = False
 
     async def balance(self):
-        return {'total_balance': '1', 'granted_balance': '0', 'topped_up_balance': '1'}
+        return {'total_balance': '1', 'granted_balance': '0', 'topped_up_balance': '2' if self.paid else '1'}
 
     async def browser(self, op, **kwargs):
         self.ops.append(op)
@@ -60,7 +63,7 @@ class SimulatedPlatform:
         if op == 'submit':
             return {'png': 'iVBORw0KGgo='}
         if op == 'history':
-            return [{'id': 'order_001', 'status': 'In progress', 'amount': '1.00', 'wechat': True, 'created': time.time()}, {'id': 'older_000'}]
+            return [{'id': 'order_001', 'status': 'Success' if self.paid else 'In progress', 'amount': '1.00', 'method': 'alipay' if self.paid else None, 'created': time.time()}, {'id': 'older_000', 'status': 'Cancelled'}]
         raise AssertionError('unexpected operation')
 
 
@@ -101,6 +104,13 @@ async def run():
             assert len(pictures) == 1 and pictures[0][0] == 'send_private_msg'
             assert pictures[0][1]['user_id'] == 80001 and pictures[0][1]['group_id'] == 70001
             print('APP_SINGLE_SUBMIT_AND_IMAGE_PRIVATE_ONLY', flush=True)
+            platform.paid = True
+            async with asyncio.timeout(11):
+                while plugin.ledger.active():
+                    await asyncio.sleep(.02)
+            row = plugin.ledger.recent()[0]
+            assert row['state'] == 'paid' and row['payment_method'] == 'alipay'
+            print('APP_WAKEUP_POLL_AND_CROSS_WALLET_RECONCILIATION', flush=True)
         finally:
             await plugin.terminate()
 

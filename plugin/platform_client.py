@@ -92,9 +92,20 @@ class Platform:
         if len(candidates) != 1:
             raise EvidenceError('order_missing')
         row = candidates[0]
-        if not row['wechat'] or Decimal(row['amount']) != amount:
+        # Platform payment labels can change after a cross-wallet payment.
+        # They are not identity or amount evidence, even before binding.
+        if Decimal(row['amount']) != amount:
             raise EvidenceError('order_metadata_mismatch')
         return row
+
+    @staticmethod
+    def isolated_balance_window(rows, baseline, platform_id):
+        """An unrelated new paid invoice makes a shared balance delta ambiguous."""
+        if not isinstance(baseline, list) or not all(isinstance(oid, str) for oid in baseline):
+            raise EvidenceError('invalid_order_baseline')
+        known = set(baseline)
+        return not any(row['status'] == 'Success' and row['id'] != platform_id and row['id'] not in known
+                       for row in rows)
 
     @staticmethod
     def identify(rows, previous_ids, amount, submitted_at):

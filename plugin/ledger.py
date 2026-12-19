@@ -41,7 +41,7 @@ class Ledger:
         path.chmod(0o600)
         with self.tx() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise RuntimeError('unsupported ledger schema version')
             if version == 0 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").fetchone():
                 # Rebuild the legacy CHECK in the same transaction. Preserve
@@ -57,8 +57,9 @@ class Ledger:
                 self._create_orders(db)
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_pending ON orders((1)) WHERE state='pending'")
             db.execute('CREATE INDEX IF NOT EXISTS day_limits ON orders(day, user_id, group_id, charged)')
-            if version == 0:
-                db.execute('PRAGMA user_version=1')
+            if version < 2:
+                db.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT CHECK(payment_method IN ('wechat','alipay'))")
+                db.execute('PRAGMA user_version=2')
 
     @staticmethod
     def _create_orders(db):
@@ -140,7 +141,8 @@ class Ledger:
         with self.tx() as db:
             db.execute('UPDATE orders SET private_message=? WHERE id=?', (str(message_id), oid))
 
-    def observe(self, oid, platform_id, status, after=None):
+    def observe(self, oid, platform_id, status, after=None, *, method=None, attributable=True):
+        method = method if method in ('wechat', 'alipay') else None
         with self.tx() as db:
             row = db.execute("SELECT * FROM orders WHERE id=? AND state='pending' AND phase='tracking'", (oid,)).fetchone()
             if not row or not platform_id or row['platform_id'] != platform_id:
@@ -159,9 +161,10 @@ class Ledger:
                 # A positive CNY top-up balance increase corroborates the exact paid order.
                 # API consumption can reduce the net increase; zero/negative remains inconclusive.
                 delta = Decimal(snap['topped_up_balance']) - Decimal(before['topped_up_balance'])
-                if Decimal(0) < delta <= Decimal(row['amount']):
+                if attributable and Decimal(0) < delta <= Decimal(row['amount']):
                     state = 'paid'
-            db.execute('UPDATE orders SET platform_status=?,after=coalesce(?,after),state=?,phase=?,completed=? WHERE id=?', (status, after_json, state, 'tracking' if state=='pending' else 'done', None if state=='pending' else time.time(), oid))
+            db.execute('UPDATE orders SET platform_status=?,after=coalesce(?,after),payment_method=?,state=?,phase=?,completed=? WHERE id=?',
+                       (status, after_json, method, state, 'tracking' if state=='pending' else 'done', None if state=='pending' else time.time(), oid))
             return state
 
     def active(self):
