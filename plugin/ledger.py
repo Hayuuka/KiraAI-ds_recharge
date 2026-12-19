@@ -11,6 +11,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
+from .limits import MAX_EXACT_INTEGER
+
 
 class Rejected(Exception):
     pass
@@ -38,18 +40,38 @@ class Ledger:
             path.touch(mode=0o600, exist_ok=True)
         path.chmod(0o600)
         with self.tx() as db:
-            db.execute('''CREATE TABLE IF NOT EXISTS orders (
-                id TEXT PRIMARY KEY, source_message TEXT NOT NULL UNIQUE,
-                adapter TEXT NOT NULL, group_id TEXT NOT NULL, user_id TEXT NOT NULL,
-                amount INTEGER NOT NULL CHECK(amount BETWEEN 1 AND 10), day TEXT NOT NULL,
-                created REAL NOT NULL, completed REAL, expires REAL, alerted REAL,
-                state TEXT NOT NULL CHECK(state IN ('pending','paid','failed','expired','cancelled')),
-                phase TEXT NOT NULL CHECK(phase IN ('preflight','submitting','tracking','done')),
-                platform_id TEXT UNIQUE, platform_status TEXT, before TEXT, after TEXT, history_before TEXT,
-                reason TEXT, private_message TEXT, charged INTEGER NOT NULL DEFAULT 0
-            )''')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version not in (0, 1):
+                raise RuntimeError('unsupported ledger schema version')
+            if version == 0 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").fetchone():
+                # Rebuild the legacy CHECK in the same transaction. Preserve
+                # order IDs, receipts, timestamps, evidence and pending locks.
+                db.execute('ALTER TABLE orders RENAME TO orders_v0')
+                self._create_orders(db)
+                fields = ('id, source_message, adapter, group_id, user_id, amount, day, '
+                          'created, completed, expires, alerted, state, phase, platform_id, '
+                          'platform_status, before, after, history_before, reason, private_message, charged')
+                db.execute(f'INSERT INTO orders ({fields}) SELECT {fields} FROM orders_v0')
+                db.execute('DROP TABLE orders_v0')
+            else:
+                self._create_orders(db)
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_pending ON orders((1)) WHERE state='pending'")
             db.execute('CREATE INDEX IF NOT EXISTS day_limits ON orders(day, user_id, group_id, charged)')
+            if version == 0:
+                db.execute('PRAGMA user_version=1')
+
+    @staticmethod
+    def _create_orders(db):
+        db.execute('''CREATE TABLE IF NOT EXISTS orders (
+            id TEXT PRIMARY KEY, source_message TEXT NOT NULL UNIQUE,
+            adapter TEXT NOT NULL, group_id TEXT NOT NULL, user_id TEXT NOT NULL,
+            amount INTEGER NOT NULL CHECK(typeof(amount)='integer' AND amount > 0), day TEXT NOT NULL,
+            created REAL NOT NULL, completed REAL, expires REAL, alerted REAL,
+            state TEXT NOT NULL CHECK(state IN ('pending','paid','failed','expired','cancelled')),
+            phase TEXT NOT NULL CHECK(phase IN ('preflight','submitting','tracking','done')),
+            platform_id TEXT UNIQUE, platform_status TEXT, before TEXT, after TEXT, history_before TEXT,
+            reason TEXT, private_message TEXT, charged INTEGER NOT NULL DEFAULT 0
+        )''')
 
     @contextmanager
     def tx(self):
@@ -63,8 +85,9 @@ class Ledger:
         finally:
             db.close()
 
-    def reserve(self, *, adapter, group, user, amount, message, user_count, user_amount, group_amount):
-        if type(amount) is not int or not 1 <= amount <= 10:
+    def reserve(self, *, adapter, group, user, amount, message,
+                user_count: int | None, user_amount: int | None, group_amount: int | None):
+        if type(amount) is not int or not 1 <= amount <= MAX_EXACT_INTEGER:
             raise Rejected('金额超出允许范围。')
         now = time.time()
         day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date().isoformat()
@@ -73,14 +96,16 @@ class Ledger:
                 raise Rejected('这条指令已处理，请勿重复发送。')
             if db.execute("SELECT 1 FROM orders WHERE state='pending'").fetchone():
                 raise Rejected('已有一笔充值正在核对，不排队；平台确认结束后才能新建。')
-            n, total = db.execute('SELECT count(*), coalesce(sum(amount),0) FROM orders WHERE day=? AND user_id=? AND charged=1', (day, user)).fetchone()
-            if n >= user_count:
-                raise Rejected('你已达到今日充值次数上限。')
-            if total + amount > user_amount:
-                raise Rejected('这笔金额会超过你的今日充值额度。')
-            used, = db.execute('SELECT coalesce(sum(amount),0) FROM orders WHERE day=? AND group_id=? AND charged=1', (day, group)).fetchone()
-            if used + amount > group_amount:
-                raise Rejected('这笔金额会超过本群的今日充值额度。')
+            if user_count is not None or user_amount is not None:
+                matching = db.execute('SELECT amount FROM orders WHERE day=? AND user_id=? AND charged=1', (day, user)).fetchall()
+                if user_count is not None and len(matching) >= user_count:
+                    raise Rejected('你已达到今日充值次数上限。')
+                if user_amount is not None and sum(r[0] for r in matching) + amount > user_amount:
+                    raise Rejected('这笔金额会超过你的今日充值额度。')
+            if group_amount is not None:
+                matching = db.execute('SELECT amount FROM orders WHERE day=? AND group_id=? AND charged=1', (day, group))
+                if sum(r[0] for r in matching) + amount > group_amount:
+                    raise Rejected('这笔金额会超过本群的今日充值额度。')
             oid = uuid.uuid4().hex
             db.execute('''INSERT INTO orders(id, source_message, adapter, group_id, user_id, amount, day, created, state, phase)
                        VALUES(?,?,?,?,?,?,?,?,'pending','preflight')''', (oid, message, adapter, group, user, amount, day, now))

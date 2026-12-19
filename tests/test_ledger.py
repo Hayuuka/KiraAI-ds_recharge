@@ -1,10 +1,13 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from plugin.ledger import EvidenceError, Ledger, Rejected
+from plugin.limits import FIELDS, MAX_EXACT_INTEGER, LimitConfigError, Limits
 from plugin.platform_client import Platform, PlatformError, configured_key
 
 
@@ -76,6 +79,43 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('1.90')), 'paid')
         self.assertEqual(json.loads(self.db.recent()[0]['after'])['topped_up_balance'], '1.90')
 
+    def test_daily_switches_are_independent_and_keep_the_global_lock(self):
+        kwargs = dict(adapter='qq', group='20001', user='10001', amount=30,
+                      user_count=None, user_amount=None, group_amount=None)
+        oid = self.db.reserve(message='large-1', **kwargs)
+        with self.assertRaisesRegex(Rejected, '不排队'):
+            self.db.reserve(message='large-2', **kwargs)
+        self.db.submitting(oid, bal('1'), [])
+        self.db.bind(oid, 'vendor-B')
+        self.db.observe(oid, 'vendor-B', 'Cancelled')
+        for field, text in [('user_count', '次数上限'), ('user_amount', '你的今日充值额度'),
+                            ('group_amount', '本群的今日充值额度')]:
+            with self.subTest(field=field), self.assertRaisesRegex(Rejected, text):
+                self.db.reserve(message='large-limit', **dict(kwargs, **{field: 1}))
+        self.db.reserve(message='large-3', **kwargs)
+
+    def test_legacy_migration_preserves_rows_and_allows_larger_amounts(self):
+        old = Path(self.root.name) / 'legacy.sqlite3'
+        with closing(sqlite3.connect(old)) as db, db, closing(sqlite3.connect(self.path)) as template:
+            # Recreate the legacy layout and its former cap, before the schema version was introduced.
+            for sql, in template.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND tbl_name='orders' ORDER BY type DESC"):
+                db.execute(sql.replace("typeof(amount)='integer' AND amount > 0", 'amount BETWEEN 1 AND 10'))
+            db.execute("INSERT INTO orders (id,source_message,adapter,group_id,user_id,amount,day,created,state,phase,platform_id,platform_status,before,after,private_message) VALUES ('paid','m1','qq','group','user',1,'day',1,'paid','done','vendor-A','Success','b1','b2','mid')")
+            db.execute("INSERT INTO orders (id,source_message,adapter,group_id,user_id,amount,day,created,state,phase,platform_id) VALUES ('pending','m2','qq','group','user',2,'day',2,'pending','tracking','vendor-B')")
+            original = db.execute('SELECT * FROM orders ORDER BY id').fetchall()
+        migrated = Ledger(old)
+        with closing(sqlite3.connect(old)) as db, db:
+            self.assertEqual(db.execute('SELECT * FROM orders ORDER BY id').fetchall(), original)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE orders SET state='pending' WHERE id='paid'")
+        self.assertEqual(migrated.active()['id'], 'pending')
+        migrated.observe('pending', 'vendor-B', 'Cancelled')
+        oid = migrated.reserve(adapter='qq', group='group', user='user', amount=25, message='m3',
+                               user_count=None, user_amount=None, group_amount=None)
+        self.assertEqual(Ledger(old).active()['id'], oid)
+        self.assertEqual(Ledger(old).active()['amount'], 25)
+
     def test_limits_count_platform_attempts(self):
         oid = self.tracking()
         self.db.observe(oid, 'vendor-B', 'Failed')
@@ -87,6 +127,29 @@ class LedgerTest(unittest.TestCase):
         self.db.observe(oid2, 'vendor-C', 'Cancelled')
         with self.assertRaises(Rejected):
             self.reserve(4, '10003')
+
+
+class LimitsTest(unittest.TestCase):
+    def test_legacy_defaults_and_existing_values(self):
+        self.assertEqual(Limits.from_config({}), Limits(10, 1, 10, 20))
+        self.assertEqual(Limits.from_config({'max_amount': 25}), Limits(25, 1, 10, 20))
+
+    def test_switches_remove_only_the_configured_quota(self):
+        for key, _, _ in FIELDS:
+            with self.subTest(key=key):
+                limits = Limits.from_config({f'{key}_enabled': False})
+                self.assertIsNone(getattr(limits, key))
+                for other, _, default in FIELDS:
+                    if other != key:
+                        self.assertEqual(getattr(limits, other), default)
+
+    def test_invalid_values_rejected_even_when_switch_is_off(self):
+        for key, label, _ in FIELDS:
+            for value in (0, -1, -999, True, 1.5, '2', None, MAX_EXACT_INTEGER + 1):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(LimitConfigError, label):
+                    Limits.from_config({key: value, f'{key}_enabled': False})
+            with self.assertRaisesRegex(LimitConfigError, label):
+                Limits.from_config({f'{key}_enabled': 'false'})
 
 
 class HistoryTest(unittest.TestCase):

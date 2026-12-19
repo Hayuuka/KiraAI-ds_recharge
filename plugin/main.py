@@ -12,6 +12,7 @@ from core.plugin import BasePlugin, Priority, logger, on
 from core.chat.message_elements import At, Text
 
 from .ledger import Ledger, Rejected
+from .limits import MAX_EXACT_INTEGER, LimitConfigError, Limits
 from .platform_client import Platform, PlatformError, configured_key
 
 
@@ -32,6 +33,8 @@ class DeepSeekRecharge(BasePlugin):
         self.flow = None
         self.owner = None
         self.ledger = None
+        self.limits = None
+        self.limit_error = None
         cfg = self.plugin_cfg
         self.groups = ids(cfg.get('allowed_groups'))
         self.blocked = ids(cfg.get('blocked_users'))
@@ -57,15 +60,12 @@ class DeepSeekRecharge(BasePlugin):
             raise
         provider_id = str(cfg.get('deepseek_provider_id', '')).strip()
         self.platform = Platform(root / 'browser.sock', lambda: configured_key(self.ctx.provider_mgr, provider_id))
-        self.cap = self._limit('max_amount', 10, 10)
-        self.user_count = self._limit('daily_user_count', 1, 100)
-        self.user_amount = self._limit('daily_user_amount', 10, 1000)
-        self.group_amount = self._limit('daily_group_amount', 20, 10000)
+        try:
+            self.limits = Limits.from_config(cfg)
+        except LimitConfigError as exc:
+            self.limit_error = f'充值限额配置错误：{exc}。暂不接受新单，已有订单继续对账。'
+            logger.warning('[ds-recharge] ' + self.limit_error)
         self.worker = asyncio.create_task(self._poll())
-
-    def _limit(self, key, default, maximum):
-        v = self.plugin_cfg.get(key, default)
-        return v if type(v) is int and 1 <= v <= maximum else default
 
     async def terminate(self):
         tasks = [t for t in (self.worker, self.flow) if t is not None]
@@ -164,7 +164,7 @@ class DeepSeekRecharge(BasePlugin):
             return
         parts = head.split()
         if len(parts) == 1 or parts[1:] == ['帮助']:
-            help_text = f'{HELP} 单笔上限 {self.cap} 元。'
+            help_text = f'{HELP} {self.limit_error or self._amount_rule()}'
             if user in self.admins:
                 help_text += ' 管理员可用 /充值 账本（脱敏）；详细凭证在服务端账本。'
             await self._group(group, help_text)
@@ -187,20 +187,34 @@ class DeepSeekRecharge(BasePlugin):
             if result is None:
                 await self._group(group,'无法私发脱敏账本，请建立临时私聊，或在服务器查账。')
             return
-        if len(parts) != 2 or not re.fullmatch(r'[1-9][0-9]?',parts[1]) or int(parts[1]) > self.cap:
-            await self._group(group,f'金额须是 1–{self.cap} 元的整数。{HELP}')
+        limits = self.limits
+        if limits is None:
+            await self._group(group, self.limit_error)
             return
-        amount = int(parts[1])
+        amount = int(parts[1]) if len(parts) == 2 and re.fullmatch(r'[1-9][0-9]{0,15}', parts[1]) else 0
+        if not 1 <= amount <= MAX_EXACT_INTEGER or (limits.max_amount is not None and amount > limits.max_amount):
+            await self._group(group, f'{self._amount_rule()}{HELP}')
+            return
         msg = str(raw.get('message_id',''))
         if not re.fullmatch(r'-?[0-9]{1,20}',msg):
             await self._group(group,'不能核验这条消息，请重新发送。')
             return
         try:
-            oid = self.ledger.reserve(adapter=self.adapter_name,group=group,user=user,amount=amount,message=f'{self.adapter_name}:{group}:{msg}',user_count=self.user_count,user_amount=self.user_amount,group_amount=self.group_amount)
+            oid = self.ledger.reserve(
+                adapter=self.adapter_name, group=group, user=user, amount=amount,
+                message=f'{self.adapter_name}:{group}:{msg}', user_count=limits.daily_user_count,
+                user_amount=limits.daily_user_amount, group_amount=limits.daily_group_amount,
+            )
         except Rejected as e:
             await self._group(group,str(e))
             return
         self.flow = asyncio.create_task(self._create(oid,group,user,amount))
+
+    def _amount_rule(self):
+        cap = self.limits.max_amount
+        if cap is None:
+            return '金额须为可精确处理的正整数元；插件未设单笔上限，以平台实际接受为准。'
+        return f'金额须是 1–{cap} 元的整数。'
 
     async def _create(self, oid, group, user, amount):
         submitted = False

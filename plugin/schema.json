@@ -5,8 +5,12 @@
   "allowed_groups":{"type":"multi_select","name":"允许的群号","allow_custom":true,"default":[]},
   "blocked_users":{"type":"multi_select","name":"禁止的 QQ 号","allow_custom":true,"default":[]},
   "admins":{"type":"multi_select","name":"管理员 QQ 号","allow_custom":true,"default":[]},
-  "max_amount":{"type":"integer","name":"单笔金额上限","default":10},
-  "daily_user_count":{"type":"integer","name":"用户每日建单次数","default":1},
-  "daily_user_amount":{"type":"integer","name":"用户每日建单金额","default":10},
-  "daily_group_amount":{"type":"integer","name":"全群每日建单金额","default":20}
+  "max_amount_enabled":{"type":"switch","name":"限制单笔金额","default":true,"hint":"关闭后插件不限制单笔金额，仍受平台规则约束。"},
+  "max_amount":{"type":"integer","name":"单笔金额上限","default":10,"hint":"须填正整数。关闭此项时保留一个有效数值。"},
+  "daily_user_count_enabled":{"type":"switch","name":"限制用户每日建单次数","default":true,"hint":"关闭后不限制此项；其他限制独立生效。"},
+  "daily_user_count":{"type":"integer","name":"用户每日建单次数","default":1,"hint":"须填正整数。关闭此项时保留一个有效数值。"},
+  "daily_user_amount_enabled":{"type":"switch","name":"限制用户每日建单金额","default":true,"hint":"关闭后不限制此项；其他限制独立生效。"},
+  "daily_user_amount":{"type":"integer","name":"用户每日建单金额","default":10,"hint":"须填正整数。关闭此项时保留一个有效数值。"},
+  "daily_group_amount_enabled":{"type":"switch","name":"限制全群每日建单金额","default":true,"hint":"关闭后不限制此项；其他限制独立生效。"},
+  "daily_group_amount":{"type":"integer","name":"全群每日建单金额","default":20,"hint":"须填正整数。关闭此项时保留一个有效数值。"}
 }

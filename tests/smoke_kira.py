@@ -1,11 +1,13 @@
 """Run inside KiraAI with this checkout on PYTHONPATH; no network or real orders."""
 import asyncio
+import json
 import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace as N
 
 from core.chat.message_elements import At, Text
+from core.config.config_field import build_fields
 from plugin.main import DeepSeekRecharge, Platform
 
 
@@ -103,5 +105,50 @@ async def run():
             await plugin.terminate()
 
 
+async def test_invalid_quota_and_larger_command():
+    schema = json.loads((Path(__file__).parents[1] / 'plugin' / 'schema.json').read_bytes())
+    fields = {f.key: f for f in build_fields(schema)}
+    for key in ('max_amount', 'daily_user_count', 'daily_user_amount', 'daily_group_amount'):
+        assert fields[key + '_enabled'].default is True
+    with tempfile.TemporaryDirectory() as d:
+        client = SimulatedOneBot()
+        adapter = N(info=N(platform='qq'), get_client=lambda: client)
+        ctx = N(get_plugin_data_dir=lambda: Path(d), adapter_mgr=N(get_adapter=lambda _: adapter))
+        cfg = dict(enabled=True, allowed_groups=['70001'], admins=['50001'], qq_adapter='onebot',
+                   max_amount=25, daily_user_amount_enabled=False, daily_group_amount_enabled=False)
+        bad = DeepSeekRecharge(ctx, dict(cfg, daily_group_amount=0))
+        await bad.initialize()
+        try:
+            assert bad.worker is not None and not bad.worker.done()
+            event = Event('/充值 25', 500)
+            await bad.command(event)
+            assert event.stopped and bad.flow is None and not bad.ledger.recent()
+            assert len(client.out) == 1 and '全群每日建单金额' in client.out[-1][1]['message'][0]['data']['text']
+            status = Event('/充值 状态', 501)
+            await bad.command(status)
+            assert status.stopped and '没有你的充值记录' in client.out[-1][1]['message'][0]['data']['text']
+            print('APP_INVALID_CONFIG_REJECTS_BEFORE_PREFLIGHT_AND_POLL_REMAINS_LIVE', flush=True)
+        finally:
+            await bad.terminate()
+        large = DeepSeekRecharge(ctx, cfg)
+        await large.initialize()
+        try:
+            await large.command(Event('/充值 26', 502))
+            assert not large.ledger.recent() and large.flow is None
+            await large.command(Event('/充值 25', 503))
+            assert large.flow is not None
+            await large.flow  # Private preflight is refused; no browser traffic.
+            assert large.ledger.recent()[0]['amount'] == 25
+            assert not large.ledger.active()
+            print('APP_CONFIGURABLE_CAP_ACCEPTS_25_REJECTS_26_WITHOUT_PLATFORM_ORDER', flush=True)
+        finally:
+            await large.terminate()
+
+
+async def main():
+    await run()
+    await test_invalid_quota_and_larger_command()
+
+
 if __name__ == '__main__':
-    asyncio.run(run())
+    asyncio.run(main())

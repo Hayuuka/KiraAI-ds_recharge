@@ -18,6 +18,7 @@ ORIGIN = 'https://platform.deepseek.com'
 HISTORY = ORIGIN + '/transactions'
 TOPUP = ORIGIN + '/top_up'
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+MAX_EXACT_INTEGER = 2**53 - 1  # Same transport range as plugin/limits.py.
 
 
 class BrowserError(Exception):
@@ -197,7 +198,7 @@ async def run(request):
         import PIL, zxingcpp  # noqa: F401
         return {'ready': True}
     amount = request.get('amount')
-    if op not in {'prepare','submit'} or type(amount) is not int or not 1 <= amount <= 10:
+    if op not in {'prepare','submit'} or type(amount) is not int or not 1 <= amount <= MAX_EXACT_INTEGER:
         raise BrowserError('bad_request')
     if op == 'prepare':
         import PIL, zxingcpp  # noqa: F401
