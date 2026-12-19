@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import fcntl
+import json
+import re
+import time
+
+from core.plugin import BasePlugin, Priority, logger, on
+from core.chat.message_elements import Text
+
+from .ledger import Ledger, Rejected
+from .platform_client import Platform, PlatformError
+
+
+STATES = {'pending':'核对中', 'paid':'已到账', 'failed':'失败', 'expired':'已过期', 'cancelled':'平台已关闭'}
+HELP = '用法：/充值 1（正整数元）、/充值 状态、/充值 帮助。二维码只私发，有效期 15 分钟；平台确认上一单结束后才可再发起。'
+NO_CHAT = '未能私聊联系你，未创建支付单。请从本群点开机器人的临时私聊，发一句普通消息后再试。'
+
+
+def ids(value):
+    if not isinstance(value, list):
+        return set()
+    return {str(x) for x in value if re.fullmatch(r'[0-9]{5,15}', str(x))}
+
+
+class DeepSeekRecharge(BasePlugin):
+    async def initialize(self):
+        self.worker = None
+        self.flow = None
+        self.owner = None
+        self.ledger = None
+        cfg = self.plugin_cfg
+        self.groups = ids(cfg.get('allowed_groups'))
+        self.blocked = ids(cfg.get('blocked_users'))
+        self.admins = ids(cfg.get('admins'))
+        self.adapter_name = str(cfg.get('qq_adapter', '')).strip()
+        if cfg.get('enabled') is not True:
+            return
+        if not (self.groups and self.admins and self.adapter_name):
+            logger.warning('[ds-recharge] Missing adapter, group allowlist or administrator; disabled')
+            return
+        root = self.ctx.get_plugin_data_dir()
+        if not root:
+            raise RuntimeError('missing plugin data directory')
+        root.chmod(0o700)
+        self.owner = (root / 'process.lock').open('a+b')
+        try:
+            fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.ledger = Ledger(root / 'orders.sqlite3')
+            self.ledger.recover_preflight()
+        except BaseException:
+            self.owner.close()
+            self.owner = None
+            raise
+        self.platform = Platform(root / 'browser.sock', root / 'balance.key')
+        self.cap = self._limit('max_amount', 10, 10)
+        self.user_count = self._limit('daily_user_count', 1, 100)
+        self.user_amount = self._limit('daily_user_amount', 10, 1000)
+        self.group_amount = self._limit('daily_group_amount', 20, 10000)
+        self.worker = asyncio.create_task(self._poll())
+
+    def _limit(self, key, default, maximum):
+        v = self.plugin_cfg.get(key, default)
+        return v if type(v) is int and 1 <= v <= maximum else default
+
+    async def terminate(self):
+        tasks = [t for t in (self.worker, self.flow) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self.owner:
+            self.owner.close()
+            self.owner = None
+
+    def _adapter(self):
+        adapter = self.ctx.adapter_mgr.get_adapter(self.adapter_name)
+        if not adapter or str(adapter.info.platform).lower() != 'qq':
+            raise PlatformError('onebot_unavailable')
+        return adapter
+
+    async def _send(self, action, params, segments):
+        try:
+            async with asyncio.timeout(13):
+                reply = await self._adapter().get_client().send_action(action, dict(params, message=segments), timeout=10)
+            if not isinstance(reply, dict) or reply.get('status') != 'ok' or type(reply.get('retcode')) is not int or reply['retcode'] != 0:
+                return None
+            data = reply.get('data')
+            return data.get('message_id') if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _text(text):
+        return {'type':'text','data':{'text':text}}
+
+    async def _group(self, group, text):
+        return await self._send('send_group_msg', {'group_id':int(group)}, [self._text(text)])
+
+    async def _private(self, group, user, segments):
+        return await self._send('send_private_msg', {'group_id':int(group),'user_id':int(user)}, segments)
+
+    async def _private_target(self, group, user):
+        # Try the verified group-temp route. Only consider ordinary private
+        # delivery for an actual friend from the same connected QQ account.
+        segments = [self._text('这是一条充值私聊预检，不包含支付码。')]
+        temp = {'group_id':int(group), 'user_id':int(user)}
+        if await self._send('send_private_msg', temp, segments) is not None:
+            return temp
+        try:
+            async with asyncio.timeout(8):
+                r = await self._adapter().get_client().send_action('get_friend_list', {}, timeout=6)
+            if not isinstance(r, dict) or r.get('status') != 'ok' or r.get('retcode') != 0:
+                return None
+            friends = r.get('data')
+            if not isinstance(friends, list) or not any(isinstance(x, dict) and str(x.get('user_id')) == user for x in friends):
+                return None
+        except Exception:
+            return None
+        direct = {'user_id':int(user)}
+        return direct if await self._send('send_private_msg', direct, segments) is not None else None
+
+    async def _alert(self, text):
+        logger.warning('[ds-recharge] Administrator attention required: ' + text)
+        for user in sorted(self.admins):
+            await self._send('send_private_msg', {'user_id':int(user)}, [self._text('DeepSeek 充值：' + text)])
+
+    @on.im_message(priority=Priority.HIGH)
+    async def command(self, event):
+        if str(event.adapter.platform).lower() != 'qq' or not event.is_group_message():
+            return
+        raw = event.raw_message or {}
+        if raw.get('post_type') != 'message' or raw.get('message_type') != 'group':
+            return
+        chain = list(event.message.chain)
+        if not chain or not isinstance(chain[0], Text):
+            return
+        prefix = re.match(r'^\s*/充值(?:\s|$)', chain[0].text)
+        if not prefix:
+            return
+        if event.adapter.name != self.adapter_name or not self.ledger:
+            return
+        event.discard(force=True)
+        event.stop()
+        group = str(event.message.group.group_id)
+        user = str(event.message.sender.user_id)
+        if (not ids([group]) or not ids([user]) or user == str(raw.get('self_id'))
+                or str(raw.get('group_id')) != group or str(raw.get('user_id')) != user):
+            return
+        if group not in self.groups:
+            await self._group(group, '本群未获充值授权。')
+            return
+        if user in self.blocked:
+            await self._group(group, '你的账号未获充值授权。')
+            return
+        if not all(isinstance(item, Text) for item in chain):
+            await self._group(group, HELP)
+            return
+        parts = ''.join(item.text for item in chain).strip().split()
+        if len(parts) == 1 or parts[1:] == ['帮助']:
+            help_text = f'{HELP} 单笔上限 {self.cap} 元。'
+            if user in self.admins:
+                help_text += ' 管理员可用 /充值 账本（脱敏）；详细凭证在服务端账本。'
+            await self._group(group, help_text)
+            return
+        if parts[1:] == ['状态']:
+            o = self.ledger.recent_for(self.adapter_name, group, user)
+            if o:
+                detail = f"你的最近一单：{o['amount']} 元，{STATES[o['state']]}。"
+                if o['state'] == 'pending':
+                    detail += ' 二维码有效期 15 分钟；等待平台确认后才可再发起。'
+            else:
+                detail = '在本群没有你的充值记录。'
+            await self._group(group,detail)
+            return
+        if parts[1:] == ['账本']:
+            if user not in self.admins:
+                await self._group(group,'只有管理员可以查账。')
+                return
+            result = await self._private(group,user,[self._text('\n'.join(f"{r['id'][:8]} · {r['amount']} 元 · {STATES[r['state']]}" for r in self.ledger.recent()) or '暂无记录。')])
+            if result is None:
+                await self._group(group,'无法私发脱敏账本，请建立临时私聊，或在服务器查账。')
+            return
+        if len(parts) != 2 or not re.fullmatch(r'[1-9][0-9]?',parts[1]) or int(parts[1]) > self.cap:
+            await self._group(group,f'金额须是 1–{self.cap} 元的整数。{HELP}')
+            return
+        amount = int(parts[1])
+        msg = str(raw.get('message_id',''))
+        if not re.fullmatch(r'-?[0-9]{1,20}',msg):
+            await self._group(group,'不能核验这条消息，请重新发送。')
+            return
+        try:
+            oid = self.ledger.reserve(adapter=self.adapter_name,group=group,user=user,amount=amount,message=f'{self.adapter_name}:{group}:{msg}',user_count=self.user_count,user_amount=self.user_amount,group_amount=self.group_amount)
+        except Rejected as e:
+            await self._group(group,str(e))
+            return
+        self.flow = asyncio.create_task(self._create(oid,group,user,amount))
+
+    async def _create(self, oid, group, user, amount):
+        submitted = False
+        try:
+            target = await self._private_target(group,user)
+            if target is None:
+                self.ledger.fail_preflight(oid,'private_preflight_failed')
+                await self._group(group,NO_CHAT)
+                return
+            baseline = await self.platform.browser('prepare',amount=amount)
+            known = [r['id'] for r in baseline]
+            if len(known) != len(set(known)) or any(r['status'] not in {'Success','Cancelled','Failed'} for r in baseline):
+                raise PlatformError('other_platform_order_or_unknown_state')
+            before = await self.platform.balance()
+            self.ledger.submitting(oid,before,known)
+            submitted = True
+            result = await self.platform.browser('submit',amount=amount)
+            rows = await self.platform.browser('history')
+            row = self.platform.identify(rows,known,amount)
+            self.ledger.bind(oid,row['id'])
+            if row['status'] != 'In progress':
+                raise PlatformError('order_not_payable')
+            qr = result.get('png')
+            if not isinstance(qr,str) or len(qr)>180000 or not base64.b64decode(qr,validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
+                raise PlatformError('qr_unreadable')
+            mid = await self._send('send_private_msg',target,[self._text(f'{amount} 元 DeepSeek 充值，二维码有效期 15 分钟。'),{'type':'image','data':{'file':'base64://'+qr}}])
+            if mid is None:
+                raise PlatformError('private_delivery_unconfirmed')
+            self.ledger.note_delivery(oid,mid)
+            await self._group(group,f'{amount} 元充值二维码已私发，有效期 15 分钟；平台确认结束前无法新建订单。')
+        except asyncio.CancelledError:
+            if not submitted:
+                self.ledger.fail_preflight(oid,'stop_before_submit')
+            raise
+        except Exception as e:
+            code = str(e) if isinstance(e, PlatformError) else 'internal_error'
+            if not submitted:
+                self.ledger.fail_preflight(oid,code)
+            if code == 'login_required':
+                await self._group(group,'DeepSeek 登录态失效，已通知管理员。')
+            elif code == 'other_platform_order_or_unknown_state':
+                await self._group(group, '平台有未确认的订单，本次没有新建支付单。')
+            elif submitted:
+                await self._group(group,'平台订单需要进一步核对。为避免重复下单，暂不接受新单。')
+            else:
+                await self._group(group,'暂时无法充值，未创建支付单。')
+            await self._alert(f'{oid[:8]}：{code}。')
+            if submitted:
+                self.ledger.mark_alerted(oid)
+
+    async def _poll(self):
+        while True:
+            try:
+                await asyncio.sleep(30)
+                if self.flow and not self.flow.done():
+                    continue
+                o = self.ledger.active()
+                if not o or o['phase']=='preflight':
+                    continue
+                status = 'unknown'
+                try:
+                    rows = await self.platform.browser('history')
+                    if o['phase']=='submitting':
+                        try:
+                            row = self.platform.identify(rows,json.loads(o['history_before']),o['amount'])
+                        except Exception as exc:
+                            raise PlatformError('submit_outcome_unbound') from exc
+                        self.ledger.bind(o['id'],row['id'])
+                        o['platform_id'] = row['id']
+                    else:
+                        row = self.platform.order(rows,o['platform_id'],o['amount'])
+                    status = row['status']
+                    after = None
+                    if status=='Success':
+                        self.ledger.observe(o['id'],o['platform_id'],status)
+                        after = await self.platform.balance()
+                    state = self.ledger.observe(o['id'],o['platform_id'],status,after)
+                    if state=='paid':
+                        await self._group(o['group_id'],f"{o['amount']} 元充值已到账。")
+                    elif state in {'cancelled','failed'}:
+                        await self._group(o['group_id'],f"{o['amount']} 元充值未到账，平台已结束该单。")
+                    elif time.time() > (o['expires'] or o['created'] + 900) + 120:
+                        raise PlatformError('terminal_evidence_delayed')
+                except Exception as e:
+                    reason = str(e) if isinstance(e,PlatformError) else 'reconciliation_unavailable'
+                    if (not o['alerted'] or time.time()-o['alerted']>=900) and (reason in {'login_required','submit_outcome_unbound'} or time.time()-o['created']>=120):
+                        if reason == 'login_required' and not o['alerted']:
+                            await self._group(o['group_id'], 'DeepSeek 登录态失效，本单继续锁定，已通知管理员。')
+                        await self._alert(f"{o['id'][:8]}：{reason}；继续锁定，需核对平台记录。")
+                        self.ledger.mark_alerted(o['id'])
+            except Exception as e:
+                logger.warning('[ds-recharge] Poll iteration failed: '+type(e).__name__)

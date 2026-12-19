@@ -1,0 +1,11 @@
+{
+  "enabled":{"type":"switch","name":"启用充值","default":false},
+  "qq_adapter":{"type":"string","name":"QQ 适配器名称","default":""},
+  "allowed_groups":{"type":"multi_select","name":"允许的群号","allow_custom":true,"default":[]},
+  "blocked_users":{"type":"multi_select","name":"禁止的 QQ 号","allow_custom":true,"default":[]},
+  "admins":{"type":"multi_select","name":"管理员 QQ 号","allow_custom":true,"default":[]},
+  "max_amount":{"type":"integer","name":"单笔金额上限","default":10},
+  "daily_user_count":{"type":"integer","name":"用户每日建单次数","default":1},
+  "daily_user_amount":{"type":"integer","name":"用户每日建单金额","default":10},
+  "daily_group_amount":{"type":"integer","name":"全群每日建单金额","default":20}
+}

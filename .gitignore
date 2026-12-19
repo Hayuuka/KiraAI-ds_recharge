@@ -2,3 +2,12 @@
 !/.gitignore
 !/LICENSE
 !/README.md
+!/plugin/
+!/plugin/*.py
+!/plugin/manifest.json
+!/plugin/schema.json
+!/tests/
+!/tests/test_*.py
+!/companion/
+!/companion/*.py
+!/tests/smoke_kira.py

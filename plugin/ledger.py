@@ -1,0 +1,156 @@
+"""Durable single-order ledger. Time never proves a submitted order is closed."""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+
+
+class Rejected(Exception):
+    pass
+
+
+class EvidenceError(Exception):
+    pass
+
+
+def money_snapshot(balance):
+    try:
+        fields = {k: Decimal(str(balance[k])) for k in ('total_balance', 'topped_up_balance', 'granted_balance')}
+    except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
+        raise EvidenceError('invalid_balance') from exc
+    if not all(x.is_finite() and x >= 0 for x in fields.values()):
+        raise EvidenceError('invalid_balance')
+    return {k: str(v) for k, v in fields.items()}
+
+
+class Ledger:
+    def __init__(self, path: Path):
+        self.path = path
+        # Ensure the main file and SQLite sidecars are not world-readable on Linux.
+        if not path.exists():
+            path.touch(mode=0o600, exist_ok=True)
+        path.chmod(0o600)
+        with self.tx() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY, source_message TEXT NOT NULL UNIQUE,
+                adapter TEXT NOT NULL, group_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount BETWEEN 1 AND 10), day TEXT NOT NULL,
+                created REAL NOT NULL, completed REAL, expires REAL, alerted REAL,
+                state TEXT NOT NULL CHECK(state IN ('pending','paid','failed','expired','cancelled')),
+                phase TEXT NOT NULL CHECK(phase IN ('preflight','submitting','tracking','done')),
+                platform_id TEXT UNIQUE, platform_status TEXT, before TEXT, after TEXT, history_before TEXT,
+                reason TEXT, private_message TEXT, charged INTEGER NOT NULL DEFAULT 0
+            )''')
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_pending ON orders((1)) WHERE state='pending'")
+            db.execute('CREATE INDEX IF NOT EXISTS day_limits ON orders(day, user_id, group_id, charged)')
+
+    @contextmanager
+    def tx(self):
+        db = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute('PRAGMA synchronous=FULL')
+            db.execute('BEGIN IMMEDIATE')
+            yield db
+            db.execute('COMMIT')
+        finally:
+            db.close()
+
+    def reserve(self, *, adapter, group, user, amount, message, user_count, user_amount, group_amount):
+        if type(amount) is not int or not 1 <= amount <= 10:
+            raise Rejected('金额超出允许范围。')
+        now = time.time()
+        day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date().isoformat()
+        with self.tx() as db:
+            if db.execute('SELECT 1 FROM orders WHERE source_message=?', (message,)).fetchone():
+                raise Rejected('这条指令已处理，请勿重复发送。')
+            if db.execute("SELECT 1 FROM orders WHERE state='pending'").fetchone():
+                raise Rejected('已有一笔充值正在核对，不排队；平台确认结束后才能新建。')
+            n, total = db.execute('SELECT count(*), coalesce(sum(amount),0) FROM orders WHERE day=? AND user_id=? AND charged=1', (day, user)).fetchone()
+            if n >= user_count:
+                raise Rejected('你已达到今日充值次数上限。')
+            if total + amount > user_amount:
+                raise Rejected('这笔金额会超过你的今日充值额度。')
+            used, = db.execute('SELECT coalesce(sum(amount),0) FROM orders WHERE day=? AND group_id=? AND charged=1', (day, group)).fetchone()
+            if used + amount > group_amount:
+                raise Rejected('这笔金额会超过本群的今日充值额度。')
+            oid = uuid.uuid4().hex
+            db.execute('''INSERT INTO orders(id, source_message, adapter, group_id, user_id, amount, day, created, state, phase)
+                       VALUES(?,?,?,?,?,?,?,?,'pending','preflight')''', (oid, message, adapter, group, user, amount, day, now))
+            return oid
+
+    def recover_preflight(self):
+        with self.tx() as db:
+            db.execute("UPDATE orders SET state='failed',phase='done',reason='restart_before_submit',completed=? WHERE state='pending' AND phase='preflight'", (time.time(),))
+
+    def fail_preflight(self, oid, reason):
+        with self.tx() as db:
+            db.execute("UPDATE orders SET state='failed',phase='done',reason=?,completed=? WHERE id=? AND phase='preflight' AND state='pending'", (reason, time.time(), oid))
+
+    def submitting(self, oid, before, history_before):
+        baseline = json.dumps(money_snapshot(before))
+        with self.tx() as db:
+            cur = db.execute("UPDATE orders SET phase='submitting',before=?,history_before=?,expires=?,charged=1 WHERE id=? AND phase='preflight' AND state='pending'", (baseline, json.dumps(history_before), time.time()+900, oid))
+            if cur.rowcount != 1:
+                raise EvidenceError('reservation_lost')
+
+    def bind(self, oid, platform_id):
+        if not isinstance(platform_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{6,128}', platform_id):
+            raise EvidenceError('invalid_platform_id')
+        with self.tx() as db:
+            cur = db.execute("UPDATE orders SET platform_id=?,phase='tracking' WHERE id=? AND phase='submitting' AND state='pending'", (platform_id, oid))
+            if cur.rowcount != 1:
+                raise EvidenceError('missing_submit_marker')
+
+    def note_delivery(self, oid, message_id):
+        with self.tx() as db:
+            db.execute('UPDATE orders SET private_message=? WHERE id=?', (str(message_id), oid))
+
+    def observe(self, oid, platform_id, status, after=None):
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM orders WHERE id=? AND state='pending' AND phase='tracking'", (oid,)).fetchone()
+            if not row or not platform_id or row['platform_id'] != platform_id:
+                raise EvidenceError('order_mismatch')
+            prior = row['platform_status']
+            if status not in {'In progress', 'Success', 'Cancelled', 'Failed'}:
+                raise EvidenceError('unknown_platform_state')
+            if prior == 'Success' and status != 'Success':
+                raise EvidenceError('contradictory_platform_state')
+            state = {'Cancelled': 'cancelled', 'Failed': 'failed'}.get(status, 'pending')
+            after_json = None
+            if status == 'Success' and after is not None:
+                snap = money_snapshot(after)
+                after_json = json.dumps(snap)
+                before = json.loads(row['before'])
+                # A positive CNY top-up balance increase corroborates the exact paid order.
+                # API consumption can reduce the net increase; zero/negative remains inconclusive.
+                delta = Decimal(snap['topped_up_balance']) - Decimal(before['topped_up_balance'])
+                if Decimal(0) < delta <= Decimal(row['amount']):
+                    state = 'paid'
+            db.execute('UPDATE orders SET platform_status=?,after=coalesce(?,after),state=?,phase=?,completed=? WHERE id=?', (status, after_json, state, 'tracking' if state=='pending' else 'done', None if state=='pending' else time.time(), oid))
+            return state
+
+    def active(self):
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM orders WHERE state='pending'").fetchone()
+            return dict(row) if row else None
+
+    def recent_for(self, adapter, group, user):
+        with self.tx() as db:
+            row = db.execute('SELECT * FROM orders WHERE adapter=? AND group_id=? AND user_id=? ORDER BY created DESC LIMIT 1', (adapter, group, user)).fetchone()
+            return dict(row) if row else None
+
+    def recent(self, limit=5):
+        with self.tx() as db:
+            return [dict(row) for row in db.execute('SELECT * FROM orders ORDER BY created DESC LIMIT ?', (limit,))]
+
+    def mark_alerted(self, oid):
+        with self.tx() as db:
+            db.execute('UPDATE orders SET alerted=? WHERE id=?', (time.time(), oid))
