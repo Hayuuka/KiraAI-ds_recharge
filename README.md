@@ -42,7 +42,7 @@ KiraAI QQ 适配器只在**入站**用 `im.group.receive` 检查群号、用 `im
 
 - `plugin/` 是 KiraAI 插件目录，安装目录名建议为 `kira-ai-plugin-ds-recharge`；启用开关默认关闭。配置已存在的 QQ 适配器名称、群白名单、管理员 QQ 与额度后再启用。不修改 KiraAI 或 OneBot 的配置代码。按 UTC+8 统计每日额度；已进入平台提交阶段的尝试计额度，不能靠失败或过期反复建单。
 - `companion/browser_worker.py` 运行于专用、已人工登录的 Chromium 容器。容器内 Chromium CDP 仅监听回环，不发布到宿主机或 QQ 网络。安装 Python 3.11、`websockets`、`Pillow==12.1.1`、`zxing-cpp==3.0.0`，把 worker 放在 `/tmp/ds_recharge_worker.py`。当前验证的官方页面为英文 UI，字段变化时失败关闭。容器重建时需重新装入 worker 与依赖，浏览器登录态应放在专用持久化卷。人工图形入口只绑定宿主机回环地址并走 SSH 隧道。
-- 宿主机用 `python3 companion/relay.py <插件数据目录的宿主机路径> <浏览器容器名>` 启动专用中转；它只创建权限受限的 `browser.sock`。目录权限 `0700`，中转和 KiraAI 进程应以相同或可访问该目录的受控身份运行。生产使用前为中转与浏览器配置受控的进程管理；不要发布 socket 或 CDP 端口。将该机器人专用的 DeepSeek Key 由管理员放入相同目录的 `balance.key`（权限 `0600`），不要粘贴在插件配置、命令行或日志中。插件只将 Key 发送给 `https://api.deepseek.com/user/balance`，不跟随重定向。
+- 宿主机用 `python3 companion/relay.py <插件数据目录的宿主机路径> <浏览器容器名>` 启动专用中转；它只创建权限受限的 `browser.sock`。目录权限 `0700`，中转和 KiraAI 进程应以相同或可访问该目录的受控身份运行。生产使用前为中转与浏览器配置受控的进程管理；不要发布 socket 或 CDP 端口。插件在 KiraAI 进程内复用指向官方 `api.deepseek.com` 的已启用供应商，不另存 Key。如果有多个候选，配置 `deepseek_provider_id` 明确指定使用机器人专用账号的供应商。插件只将 Key 发送给 `https://api.deepseek.com/user/balance`，不跟随重定向。
 - `orders.sqlite3` 仅服务端可读，含订单凭证和余额快照。管理员群内可用 `/充值 账本` 请求私发脱敏摘要；排障时在服务端核对详细账本与官方交易记录。不要在插件运行时手改账本。正常运行期间不要在同一 DeepSeek 账号另行手工建单：识别新单依赖提交前后唯一新增交易、金额和支付方式一致，且平台创建时间落在提交窗口内；发现旧单进行中、状态未知、编号不匹配或新增多笔时拒绝或保锁。断点恢复不会重新点击支付，也不会重发无法确认的支付码。
 - 对账用官方 `Success` 和付款后充值余额的正向净增量共同确认，净增量不得大于本单金额。如果机器人持续消耗抵消了净增量，或登录、网络、页面数据无法确认，会留单告警，不把估算当到账。管理员通知走 QQ 私聊并留脱敏本地告警；上线前需确认管理员可收到。
 

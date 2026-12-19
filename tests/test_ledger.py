@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from plugin.ledger import EvidenceError, Ledger, Rejected
-from plugin.platform_client import Platform
+from plugin.platform_client import Platform, PlatformError, configured_key
 
 
 def bal(topped):
@@ -103,3 +103,22 @@ class HistoryTest(unittest.TestCase):
         for suspect in (None, 993, 1090, float('nan')):
             with self.assertRaises(EvidenceError):
                 Platform.identify([dict(new, created=suspect), rows[1]], ['history-A'], 1, 999)
+
+
+class ProviderTest(unittest.TestCase):
+    def test_only_active_official_provider_can_supply_key(self):
+        from types import SimpleNamespace as N
+        entries = {
+            'official': N(provider_config={'base_url':'https://api.deepseek.com/v1','api_key':'fixture-only'}),
+            'other': N(provider_config={'base_url':'https://api.deepseek.com.example.org','api_key':'other-fixture'}),
+            'impostor': N(provider_config={'base_url':'https://user@api.deepseek.com:444','api_key':'other-fixture'}),
+        }
+        manager = N(get_all_providers=lambda: entries, get_provider=entries.get)
+        self.assertEqual(configured_key(manager, ''), 'fixture-only')
+        for key in ('other', 'impostor', 'not-found'):
+            with self.assertRaises(PlatformError):
+                configured_key(manager, key)
+        entries['another'] = entries['official']
+        with self.assertRaises(PlatformError):
+            configured_key(manager, '')
+        self.assertEqual(configured_key(manager, 'official'), 'fixture-only')

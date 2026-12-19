@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from pathlib import Path
 from decimal import Decimal
+from urllib.parse import urlsplit
 
 
 from .ledger import EvidenceError, money_snapshot
@@ -14,10 +16,40 @@ class PlatformError(Exception):
     pass
 
 
+def configured_key(manager, provider_id):
+    """Return only the credential for an unambiguous official DeepSeek endpoint."""
+    providers = manager.get_all_providers()
+    candidates = []
+    for pid in providers:
+        if provider_id and pid != provider_id:
+            continue
+        provider = manager.get_provider(pid)
+        cfg = getattr(provider, 'provider_config', None)
+        if not isinstance(cfg, dict):
+            continue
+        try:
+            endpoint = urlsplit(str(cfg.get('base_url', '')))
+            official = (
+                endpoint.scheme == 'https' and endpoint.hostname == 'api.deepseek.com'
+                and endpoint.port in (None, 443) and endpoint.username is None
+                and endpoint.password is None and not endpoint.query and not endpoint.fragment
+            )
+        except ValueError:
+            continue
+        if official:
+            candidates.append(cfg)
+    if len(candidates) != 1:
+        raise PlatformError('balance_provider_missing_or_ambiguous')
+    key = candidates[0].get('api_key')
+    if not isinstance(key, str) or not re.fullmatch(r'[!-~]{1,512}', key.strip()):
+        raise PlatformError('balance_key_missing')
+    return key.strip()
+
+
 class Platform:
-    def __init__(self, socket: Path, key_file: Path):
+    def __init__(self, socket: Path, key_source):
         self.socket = socket
-        self.key_file = key_file
+        self.key_source = key_source
 
     async def browser(self, op, **args):
         writer = None
@@ -41,11 +73,7 @@ class Platform:
         import aiohttp
 
         try:
-            if self.key_file.stat().st_mode & 0o077:
-                raise PlatformError('balance_key_permissions')
-            key = self.key_file.read_text(encoding='utf-8').strip()
-            if not key or '\n' in key or '\r' in key:
-                raise PlatformError('balance_key_missing')
+            key = self.key_source()
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.get('https://api.deepseek.com/user/balance', headers={'Authorization': 'Bearer ' + key}, allow_redirects=False) as resp:
                     if resp.status != 200:

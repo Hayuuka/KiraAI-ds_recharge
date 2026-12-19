@@ -11,7 +11,7 @@ from core.plugin import BasePlugin, Priority, logger, on
 from core.chat.message_elements import Text
 
 from .ledger import Ledger, Rejected
-from .platform_client import Platform, PlatformError
+from .platform_client import Platform, PlatformError, configured_key
 
 
 STATES = {'pending':'核对中', 'paid':'已到账', 'failed':'失败', 'expired':'已过期', 'cancelled':'平台已关闭'}
@@ -54,7 +54,8 @@ class DeepSeekRecharge(BasePlugin):
             self.owner.close()
             self.owner = None
             raise
-        self.platform = Platform(root / 'browser.sock', root / 'balance.key')
+        provider_id = str(cfg.get('deepseek_provider_id', '')).strip()
+        self.platform = Platform(root / 'browser.sock', lambda: configured_key(self.ctx.provider_mgr, provider_id))
         self.cap = self._limit('max_amount', 10, 10)
         self.user_count = self._limit('daily_user_count', 1, 100)
         self.user_amount = self._limit('daily_user_amount', 10, 1000)

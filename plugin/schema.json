@@ -1,5 +1,6 @@
 {
   "enabled":{"type":"switch","name":"启用充值","default":false},
+  "deepseek_provider_id":{"type":"string","name":"DeepSeek 供应商 ID（仅有一项时可留空）","default":""},
   "qq_adapter":{"type":"string","name":"QQ 适配器名称","default":""},
   "allowed_groups":{"type":"multi_select","name":"允许的群号","allow_custom":true,"default":[]},
   "blocked_users":{"type":"multi_select","name":"禁止的 QQ 号","allow_custom":true,"default":[]},
