@@ -6,16 +6,17 @@ import fcntl
 import json
 import re
 import time
+from itertools import dropwhile, takewhile
 
 from core.plugin import BasePlugin, Priority, logger, on
-from core.chat.message_elements import Text
+from core.chat.message_elements import At, Text
 
 from .ledger import Ledger, Rejected
 from .platform_client import Platform, PlatformError, configured_key
 
 
 STATES = {'pending':'核对中', 'paid':'已到账', 'failed':'失败', 'expired':'已过期', 'cancelled':'平台已关闭'}
-HELP = '用法：/充值 1（正整数元）、/充值 状态、/充值 帮助。二维码只私发，有效期 15 分钟；平台确认上一单结束后才可再发起。'
+HELP = '用法：/充值 1（正整数元）、/充值 状态、/充值 帮助，指令前可选 @机器人。二维码只私发，有效期 15 分钟；平台确认上一单结束后才可再发起。'
 NO_CHAT = '未能私聊联系你，未创建支付单。请从本群点开机器人的临时私聊，发一句普通消息后再试。'
 
 
@@ -134,11 +135,14 @@ class DeepSeekRecharge(BasePlugin):
         raw = event.raw_message or {}
         if raw.get('post_type') != 'message' or raw.get('message_type') != 'group':
             return
-        chain = list(event.message.chain)
-        if not chain or not isinstance(chain[0], Text):
-            return
-        prefix = re.match(r'^\s*/充值(?:\s|$)', chain[0].text)
-        if not prefix:
+        # QQ represents @bot as a separate At segment, not part of Text.
+        # Strip only a single leading mention of this bot. Mentions of
+        # other users, @all, replies and attachments are not command syntax.
+        chain = list(dropwhile(lambda item: isinstance(item, Text) and not item.text.strip(), event.message.chain))
+        if chain and isinstance(chain[0], At) and chain[0].pid == str(raw.get('self_id')):
+            chain = chain[1:]
+        head = ''.join(item.text for item in takewhile(lambda item: isinstance(item, Text), chain))
+        if not re.match(r'^\s*/充值(?:\s|$)', head):
             return
         if event.adapter.name != self.adapter_name or not self.ledger:
             return
@@ -158,7 +162,7 @@ class DeepSeekRecharge(BasePlugin):
         if not all(isinstance(item, Text) for item in chain):
             await self._group(group, HELP)
             return
-        parts = ''.join(item.text for item in chain).strip().split()
+        parts = head.split()
         if len(parts) == 1 or parts[1:] == ['帮助']:
             help_text = f'{HELP} 单笔上限 {self.cap} 元。'
             if user in self.admins:

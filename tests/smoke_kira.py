@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace as N
 
-from core.chat.message_elements import Text
+from core.chat.message_elements import At, Text
 from plugin.main import DeepSeekRecharge, Platform
 
 
@@ -14,7 +14,7 @@ class Event:
     stopped = False
 
     def __init__(self, text, number, user='80001'):
-        self.message = N(chain=[Text(text)], group=N(group_id='70001'), sender=N(user_id=user))
+        self.message = N(chain=[Text(text)] if isinstance(text, str) else text, group=N(group_id='70001'), sender=N(user_id=user))
         self.raw_message = dict(post_type='message', message_type='group', self_id='90001', message_id=number, group_id=70001, user_id=int(user))
 
     def is_group_message(self):
@@ -72,13 +72,23 @@ async def run():
         await plugin.initialize()
         plugin.platform = platform
         try:
+            for i, peer in enumerate(('80002', 'all'), 90):
+                unrelated = Event([At(peer), Text(' /充值 1')], i)
+                await plugin.command(unrelated)
+                assert not unrelated.stopped and not platform.ops and not plugin.ledger.active()
+            mention_status = Event([Text(' '), At('90001'), Text(' /充'), Text('值 状态')], 92)
+            await plugin.command(mention_status)
+            assert mention_status.stopped and not platform.ops and not plugin.ledger.active()
+            assert client.out[-1][0] == 'send_group_msg'
+            assert '没有你的充值记录' in client.out[-1][1]['message'][0]['data']['text']
+            print('APP_BOT_MENTION_STATUS_INTERCEPTED_WITHOUT_SUBMIT', flush=True)
             first = Event('/充值 1', 101)
             await plugin.command(first)
             await plugin.flow
             assert first.stopped and not platform.ops and not plugin.ledger.active()
             print('APP_PRIVATE_FAILURE_NO_SUBMIT', flush=True)
             client.refuse = False
-            first = Event('/充值 1', 102)
+            first = Event([At('90001'), Text(' /充值 1')], 102)
             await plugin.command(first)
             second = Event('/充值 1', 103, user='80002')
             await plugin.command(second)
