@@ -14,7 +14,11 @@
 
 ## 白名单与验收
 
-KiraAI QQ 适配器在入站 `im.group.receive` 用群号检查群名单，在 `im.direct.receive` 用发信人 QQ 号检查用户名单。临时消息在 OneBot 里属于私聊，来源群另在 `sender.group_id`；群白名单不替代私聊用户名单。插件不绕过或修改这些规则。没有权限时，群入口与私聊入口分别失败关闭。
+KiraAI QQ 适配器只在**入站**用 `im.group.receive` 检查群号、用 `im.direct.receive` 检查私聊发信人。充值、取消和状态指令一律在允许的群内接收；插件不读取临时私聊指令，也不要求发起人进入 KiraAI 的私聊白名单或修改白名单模式。
+
+非好友首次使用时，从原群打开机器人临时私聊，发一条普通消息（不要发敏感信息）。[SnowLuma v2.4.3 先登记 `(发信人, 来源群)`](https://github.com/xxynet/SnowLuma/blob/v2.4.3/packages/onebot/src/event-pipeline.ts#L403-L422)，再向 KiraAI 派发消息。KiraAI 可以丢弃这条入站消息，但不会撤销 SnowLuma 的登记。出站前通过同一 OneBot 连接显式调用 `send_private_msg`，`user_id` 和 `group_id` 都来自原群指令；[SnowLuma 校验同一会话是否存在](https://github.com/xxynet/SnowLuma/blob/v2.4.3/packages/onebot/src/modules/message-actions.ts#L1012-L1030)。仅打开窗口、只发群指令、从不同群建立会话，都不能当成已建立该会话。SnowLuma 重启或会话到期后可能需要重开。
+
+已在部署镜像中使用虚构身份和模拟 WebSocket 验证：入站临时消息被 KiraAI 拦截时，出站客户端仍可提交包含原群号和发起人号的 OneBot 请求。这不是 QQ 实发验证。实发验收应保持白名单模式不变，用**不在私聊白名单且不是机器人好友**的账号分别确认：未先发临时消息时拒绝，其他来源群的会话不能代替，原群发过临时消息后仅本人收到可扫描的无支付信息测试码。群内不得出现图片；对方不用在私聊回复任何指令。
 
 上线前须用无支付信息的测试二维码验证好友、非好友未建临时会话、非好友已建同群临时会话、跨群拒绝以及白名单拦截。还须验证官方页接受的金额、二维码有效期和取消语义、登录过期、重启恢复及经确认的真实小额支付。未验证项不视为已实现。
 
