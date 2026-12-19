@@ -5,7 +5,7 @@ import json
 import math
 import re
 from pathlib import Path
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 
@@ -99,13 +99,40 @@ class Platform:
         return row
 
     @staticmethod
-    def isolated_balance_window(rows, baseline, platform_id):
-        """An unrelated new paid invoice makes a shared balance delta ambiguous."""
+    def other_credits(rows, baseline, platform_id):
+        """Return upper bounds on other recharge credits in a complete window."""
         if not isinstance(baseline, list) or not all(isinstance(oid, str) for oid in baseline):
             raise EvidenceError('invalid_order_baseline')
         known = set(baseline)
-        return not any(row['status'] == 'Success' and row['id'] != platform_id and row['id'] not in known
-                       for row in rows)
+        ids = [r['id'] for r in rows]
+        if len(ids) != len(set(ids)) or len(known) != len(baseline) or platform_id in known or platform_id not in ids:
+            raise EvidenceError('ambiguous_balance_history')
+        if baseline:
+            # Require a contiguous overlap with the checkout baseline, even
+            # if the platform has dropped old rows from the end of the page.
+            try:
+                boundary = ids.index(baseline[0])
+            except ValueError as exc:
+                raise EvidenceError('incomplete_balance_history') from exc
+            if ids[boundary:] != baseline[:len(ids) - boundary] or any(k in known for k in ids[:boundary]):
+                raise EvidenceError('incomplete_balance_history')
+        credits = {}
+        for row in rows:
+            oid = row['id']
+            if oid == platform_id or oid in known:
+                continue
+            if row['status'] in {'Cancelled', 'Failed'}:
+                continue
+            if row['status'] != 'Success':
+                raise EvidenceError('other_order_not_terminal')
+            try:
+                amount = Decimal(row['amount'])
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise EvidenceError('invalid_other_order_amount') from exc
+            if not amount.is_finite() or amount <= 0:
+                raise EvidenceError('invalid_other_order_amount')
+            credits[oid] = str(amount)
+        return credits
 
     @staticmethod
     def identify(rows, previous_ids, amount, submitted_at):

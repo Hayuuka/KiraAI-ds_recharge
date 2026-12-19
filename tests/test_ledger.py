@@ -73,15 +73,16 @@ class LedgerTest(unittest.TestCase):
         oid = self.tracking()
         self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success'), 'pending')
         self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('1')), 'pending')
-        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('3'), method='alipay'), 'pending')
+        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('3'), method='alipay', other_credits={}), 'pending')
         self.assertEqual(self.db.active()['payment_method'], 'alipay')
-        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('1.50'), attributable=False), 'pending')
+        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('1.50'), other_credits={'other-A': '1'}), 'pending')
         self.assertIsNotNone(self.db.active()['after'])
         with self.assertRaises(EvidenceError):
             self.db.observe(oid, 'vendor-B', 'Cancelled')
-        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('1.90'), method='unknown'), 'paid')
+        self.assertEqual(self.db.observe(oid, 'vendor-B', 'Success', bal('2.90'), method='unknown', other_credits={'other-A': '1'}), 'paid')
         self.assertIsNone(self.db.recent()[0]['payment_method'])
-        self.assertEqual(json.loads(self.db.recent()[0]['after'])['topped_up_balance'], '1.90')
+        self.assertEqual(json.loads(self.db.recent()[0]['balance_other_credits']), {'other-A': '1'})
+        self.assertEqual(json.loads(self.db.recent()[0]['after'])['topped_up_balance'], '2.90')
 
     def test_daily_switches_are_independent_and_keep_the_global_lock(self):
         kwargs = dict(adapter='qq', group='20001', user='10001', amount=30,
@@ -104,14 +105,15 @@ class LedgerTest(unittest.TestCase):
             # Recreate the legacy layout and its former cap, before the schema version was introduced.
             for sql, in template.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND tbl_name='orders' ORDER BY type DESC"):
                 db.execute(sql.replace("typeof(amount)='integer' AND amount > 0", 'amount BETWEEN 1 AND 10')
-                           .replace(", payment_method TEXT CHECK(payment_method IN ('wechat','alipay'))", ''))
+                           .replace(", payment_method TEXT CHECK(payment_method IN ('wechat','alipay'))", '')
+                           .replace(', balance_other_credits TEXT', ''))
             db.execute("INSERT INTO orders (id,source_message,adapter,group_id,user_id,amount,day,created,state,phase,platform_id,platform_status,before,after,private_message) VALUES ('paid','m1','qq','group','user',1,'day',1,'paid','done','vendor-A','Success','b1','b2','mid')")
             db.execute("INSERT INTO orders (id,source_message,adapter,group_id,user_id,amount,day,created,state,phase,platform_id) VALUES ('pending','m2','qq','group','user',2,'day',2,'pending','tracking','vendor-B')")
             original = db.execute('SELECT * FROM orders ORDER BY id').fetchall()
         migrated = Ledger(old)
         with closing(sqlite3.connect(old)) as db, db:
-            self.assertEqual(db.execute('SELECT * FROM orders ORDER BY id').fetchall(), [r + (None,) for r in original])
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT * FROM orders ORDER BY id').fetchall(), [r + (None, None) for r in original])
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE orders SET state='pending' WHERE id='paid'")
         self.assertEqual(migrated.active()['id'], 'pending')
@@ -158,14 +160,21 @@ class LimitsTest(unittest.TestCase):
 
 
 class HistoryTest(unittest.TestCase):
-    def test_isolated_balance_window_excludes_other_new_success(self):
-        baseline = ['old_success']
+    def test_other_credits_only_for_a_complete_window(self):
+        baseline = ['old_success', 'older_cancelled']
         rows = [{'id':'this_order','status':'Success'}, {'id':'old_success','status':'Success'}]
-        self.assertTrue(Platform.isolated_balance_window(rows, baseline, 'this_order'))
-        rows.append({'id':'manual_order','status':'In progress'})
-        self.assertTrue(Platform.isolated_balance_window(rows, baseline, 'this_order'))
-        rows[-1]['status'] = 'Success'
-        self.assertFalse(Platform.isolated_balance_window(rows, baseline, 'this_order'))
+        self.assertEqual(Platform.other_credits(rows, baseline, 'this_order'), {})
+        other = {'id':'manual_order','status':'In progress','amount':'1.00'}
+        rows.insert(0, other)
+        with self.assertRaises(EvidenceError):
+            Platform.other_credits(rows, baseline, 'this_order')
+        other['status'] = 'Cancelled'
+        self.assertEqual(Platform.other_credits(rows, baseline, 'this_order'), {})
+        other['status'] = 'Success'
+        self.assertEqual(Platform.other_credits(rows, baseline, 'this_order'), {'manual_order':'1.00'})
+        for broken in (rows[:-1], rows + [rows[-1]], rows + [dict(other, id='unexpected')]):
+            with self.assertRaises(EvidenceError):
+                Platform.other_credits(broken, baseline, 'this_order')
 
     def test_single_new_row(self):
         new = {'id':'vendor-B', 'amount':'1.00', 'created':1000}

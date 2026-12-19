@@ -41,7 +41,7 @@ class Ledger:
         path.chmod(0o600)
         with self.tx() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2):
+            if version not in (0, 1, 2, 3):
                 raise RuntimeError('unsupported ledger schema version')
             if version == 0 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").fetchone():
                 # Rebuild the legacy CHECK in the same transaction. Preserve
@@ -59,7 +59,9 @@ class Ledger:
             db.execute('CREATE INDEX IF NOT EXISTS day_limits ON orders(day, user_id, group_id, charged)')
             if version < 2:
                 db.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT CHECK(payment_method IN ('wechat','alipay'))")
-                db.execute('PRAGMA user_version=2')
+            if version < 3:
+                db.execute('ALTER TABLE orders ADD COLUMN balance_other_credits TEXT')
+                db.execute('PRAGMA user_version=3')
 
     @staticmethod
     def _create_orders(db):
@@ -141,7 +143,7 @@ class Ledger:
         with self.tx() as db:
             db.execute('UPDATE orders SET private_message=? WHERE id=?', (str(message_id), oid))
 
-    def observe(self, oid, platform_id, status, after=None, *, method=None, attributable=True):
+    def observe(self, oid, platform_id, status, after=None, *, method=None, other_credits=None):
         method = method if method in ('wechat', 'alipay') else None
         with self.tx() as db:
             row = db.execute("SELECT * FROM orders WHERE id=? AND state='pending' AND phase='tracking'", (oid,)).fetchone()
@@ -154,17 +156,24 @@ class Ledger:
                 raise EvidenceError('contradictory_platform_state')
             state = {'Cancelled': 'cancelled', 'Failed': 'failed'}.get(status, 'pending')
             after_json = None
+            credits_json = None
             if status == 'Success' and after is not None:
                 snap = money_snapshot(after)
                 after_json = json.dumps(snap)
                 before = json.loads(row['before'])
-                # A positive CNY top-up balance increase corroborates the exact paid order.
-                # API consumption can reduce the net increase; zero/negative remains inconclusive.
                 delta = Decimal(snap['topped_up_balance']) - Decimal(before['topped_up_balance'])
-                if attributable and Decimal(0) < delta <= Decimal(row['amount']):
-                    state = 'paid'
-            db.execute('UPDATE orders SET platform_status=?,after=coalesce(?,after),payment_method=?,state=?,phase=?,completed=? WHERE id=?',
-                       (status, after_json, method, state, 'tracking' if state=='pending' else 'done', None if state=='pending' else time.time(), oid))
+                if other_credits is not None:
+                    # Subtract the full nominal amount of every other credit,
+                    # not an estimate of how much of that credit remains.
+                    other_total = sum(map(Decimal, other_credits.values()), Decimal(0))
+                    credits_json = json.dumps(other_credits, sort_keys=True)
+                    if 0 < delta - other_total <= Decimal(row['amount']):
+                        state = 'paid'
+            db.execute('UPDATE orders SET platform_status=?,after=coalesce(?,after),'
+                       'balance_other_credits=CASE WHEN ? IS NULL THEN balance_other_credits ELSE ? END,'
+                       'payment_method=?,state=?,phase=?,completed=? WHERE id=?',
+                       (status, after_json, after_json, credits_json, method, state,
+                        'tracking' if state=='pending' else 'done', None if state=='pending' else time.time(), oid))
             return state
 
     def active(self):

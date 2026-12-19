@@ -47,14 +47,14 @@ class SimulatedOneBot:
 class SimulatedPlatform:
     identify = staticmethod(Platform.identify)
     order = staticmethod(Platform.order)
-    isolated_balance_window = staticmethod(Platform.isolated_balance_window)
+    other_credits = staticmethod(Platform.other_credits)
 
     def __init__(self):
         self.ops = []
         self.paid = False
 
     async def balance(self):
-        return {'total_balance': '1', 'granted_balance': '0', 'topped_up_balance': '2' if self.paid else '1'}
+        return {'total_balance': '2.90' if self.paid else '1', 'granted_balance': '0', 'topped_up_balance': '2.90' if self.paid else '1'}
 
     async def browser(self, op, **kwargs):
         self.ops.append(op)
@@ -63,7 +63,8 @@ class SimulatedPlatform:
         if op == 'submit':
             return {'png': 'iVBORw0KGgo='}
         if op == 'history':
-            return [{'id': 'order_001', 'status': 'Success' if self.paid else 'In progress', 'amount': '1.00', 'method': 'alipay' if self.paid else None, 'created': time.time()}, {'id': 'older_000', 'status': 'Cancelled'}]
+            prior = [{'id': 'manual_001', 'status': 'Success', 'amount': '1'}] if self.paid else []
+            return prior + [{'id': 'order_001', 'status': 'Success' if self.paid else 'In progress', 'amount': '1.00', 'method': 'alipay' if self.paid else None, 'created': time.time()}, {'id': 'older_000', 'status': 'Cancelled'}]
         raise AssertionError('unexpected operation')
 
 
@@ -110,6 +111,7 @@ async def run():
                     await asyncio.sleep(.02)
             row = plugin.ledger.recent()[0]
             assert row['state'] == 'paid' and row['payment_method'] == 'alipay'
+            assert json.loads(row['balance_other_credits']) == {'manual_001': '1'}
             print('APP_WAKEUP_POLL_AND_CROSS_WALLET_RECONCILIATION', flush=True)
         finally:
             await plugin.terminate()

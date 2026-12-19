@@ -313,19 +313,24 @@ class DeepSeekRecharge(BasePlugin):
             status = row['status']
             method = row.get('method')
             after = None
-            attributable = True
+            credits = None
             if status == 'Success':
                 # Store payment evidence even if the balance endpoint is temporarily unavailable.
                 self.ledger.observe(o['id'], o['platform_id'], status, method=method)
-                attributable = self.platform.isolated_balance_window(rows, baseline, o['platform_id'])
                 after = await self.platform.balance()
-            state = self.ledger.observe(o['id'], o['platform_id'], status, after, method=method, attributable=attributable)
+                # Re-read history after sampling the balance so newly posted
+                # invoices cannot silently be counted towards our own credit.
+                rows = await self.platform.browser('history')
+                row = self.platform.order(rows, o['platform_id'], o['amount'])
+                if row['status'] != 'Success':
+                    raise EvidenceError('contradictory_platform_state')
+                method = row.get('method')
+                credits = self.platform.other_credits(rows, baseline, o['platform_id'])
+            state = self.ledger.observe(o['id'], o['platform_id'], status, after, method=method, other_credits=credits)
             if state == 'paid':
                 await self._group(o['group_id'], f"{o['amount']} 元充值已到账。")
             elif state in {'cancelled', 'failed'}:
                 await self._group(o['group_id'], f"{o['amount']} 元充值未到账，平台已结束该单。")
-            elif not attributable:
-                raise PlatformError('balance_evidence_mixed')
             elif status == 'Success' and time.time() - o['created'] >= 120:
                 raise PlatformError('balance_evidence_insufficient')
             elif time.time() > (o['expires'] or o['created'] + 900) + 120:
