@@ -39,7 +39,7 @@ async def main(root: Path, container: str):
             else:
                 async with lock:
                     proc = await asyncio.create_subprocess_exec(
-                        'docker','exec','-i',container,'timeout','-k','2','71','python','-B','/tmp/ds_recharge_worker.py',
+                        'docker','exec','-i',container,'timeout','-k','2','71','python','-B','/srv/ds-recharge/browser_worker.py',
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     )
                     result, _ = await asyncio.wait_for(proc.communicate(line),73)
