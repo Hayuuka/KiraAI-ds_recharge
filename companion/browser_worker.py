@@ -89,14 +89,15 @@ if(login())return {login:true};if(location.href!==ORIGIN_URL||document.readyStat
 const tables=[...document.querySelectorAll('table')].filter(e=>e.getClientRects().length);
 if(tables.length!==1)return null;
 const t=tables[0];const headers=[...t.querySelectorAll('thead th')].map(e=>e.innerText.trim().toLowerCase());
-if(headers[1]!=='status'||headers[2]!=='amount'||headers[3]!=='payment method')return null;
+if(headers[1]!=='status'||headers[2]!=='amount'||headers[3]!=='payment method'||headers[4]!=='created')return null;
 const rows=[...t.querySelectorAll('tbody tr')];
 const out=[];
-for(const r of rows){const [id,status,amount,method]=r.cells;if(!method)continue;
+for(const r of rows){const [id,status,amount,method,created]=r.cells;if(!created)continue;
 const a=amount.innerText.trim();const m=a.match(/^(?:(?:CNY|RMB|[\u00a5\uffe5])\s*)?\+?(\d+(?:\.\d{1,2})?)(?:\s*(?:CNY|RMB|\u5143))?$/i);
 const key=id.innerText.trim().replace(/\s+/g,'');
 if(!/^[A-Za-z0-9_-]{6,128}$/.test(key)||!m)return null;
-out.push({id:key,status:status.innerText.trim(),amount:m[1],wechat:/wechat/i.test(method.innerText)||!!method.querySelector('img[alt*="wechat" i]')});}
+const dt=created.innerText.trim();const at=/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(dt)?Date.parse(dt.replace(' ','T'))/1000:null;
+out.push({id:key,status:status.innerText.trim(),amount:m[1],created:at, wechat:/wechat/i.test(method.innerText)||!!method.querySelector('img[alt*="wechat" i]')});}
 if(!out.length&&!/no data|no transactions|no records/i.test(t.innerText))return null;
 return out;})()'''.replace('LOGIN', LOGIN).replace('ORIGIN_URL', json.dumps(HISTORY))
 

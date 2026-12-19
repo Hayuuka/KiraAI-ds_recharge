@@ -1,6 +1,7 @@
 """Run inside KiraAI with this checkout on PYTHONPATH; no network or real orders."""
 import asyncio
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace as N
 
@@ -57,7 +58,7 @@ class SimulatedPlatform:
         if op == 'submit':
             return {'png': 'iVBORw0KGgo='}
         if op == 'history':
-            return [{'id': 'order_001', 'status': 'In progress', 'amount': '1.00', 'wechat': True}, {'id': 'older_000'}]
+            return [{'id': 'order_001', 'status': 'In progress', 'amount': '1.00', 'wechat': True, 'created': time.time()}, {'id': 'older_000'}]
         raise AssertionError('unexpected operation')
 
 

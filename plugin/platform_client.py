@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 from decimal import Decimal
 
@@ -68,7 +69,7 @@ class Platform:
         return row
 
     @staticmethod
-    def identify(rows, previous_ids, amount):
+    def identify(rows, previous_ids, amount, submitted_at):
         current_ids = [row['id'] for row in rows]
         if len(set(current_ids)) != len(current_ids):
             raise EvidenceError('duplicate_order_ids')
@@ -79,4 +80,8 @@ class Platform:
         new_ids = [oid for oid in current_ids if oid not in previous_ids]
         if len(new_ids) != 1 or new_ids[0] != current_ids[0]:
             raise EvidenceError('order_ambiguous')
-        return Platform.order(rows, new_ids[0], amount)
+        row = Platform.order(rows, new_ids[0], amount)
+        created = row.get('created')
+        if type(created) not in {int, float} or not math.isfinite(created) or not submitted_at - 5 <= created <= submitted_at + 90:
+            raise EvidenceError('order_outside_submit_window')
+        return row

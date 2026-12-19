@@ -96,10 +96,12 @@ class Ledger:
 
     def submitting(self, oid, before, history_before):
         baseline = json.dumps(money_snapshot(before))
+        stamp = time.time()
         with self.tx() as db:
-            cur = db.execute("UPDATE orders SET phase='submitting',before=?,history_before=?,expires=?,charged=1 WHERE id=? AND phase='preflight' AND state='pending'", (baseline, json.dumps(history_before), time.time()+900, oid))
+            cur = db.execute("UPDATE orders SET phase='submitting',before=?,history_before=?,expires=?,charged=1 WHERE id=? AND phase='preflight' AND state='pending'", (baseline, json.dumps(history_before), stamp+900, oid))
             if cur.rowcount != 1:
                 raise EvidenceError('reservation_lost')
+            return stamp
 
     def bind(self, oid, platform_id):
         if not isinstance(platform_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{6,128}', platform_id):

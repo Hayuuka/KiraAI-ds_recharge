@@ -91,11 +91,15 @@ class LedgerTest(unittest.TestCase):
 
 class HistoryTest(unittest.TestCase):
     def test_single_new_row(self):
-        new = {'id':'vendor-B', 'amount':'1.00', 'wechat':True}
+        new = {'id':'vendor-B', 'amount':'1.00', 'wechat':True, 'created':1000}
         rows = [new, {'id':'history-A'}]
-        self.assertEqual(Platform.identify(rows, ['history-A','history-Z'], 1), new)
+        self.assertEqual(Platform.identify(rows, ['history-A','history-Z'], 1, 999), new)
         for batch in ([new], [new, new], [new, {'id':'history-A'}, {'id':'manual-X'}]):
             with self.assertRaises(EvidenceError):
-                Platform.identify(batch, ['history-A'], 1)
+                Platform.identify(batch, ['history-A'], 1, 999)
         with self.assertRaises(EvidenceError):
-            Platform.identify(rows, ['history-A'], 2)
+            Platform.identify(rows, ['history-A'], 2, 999)
+
+        for suspect in (None, 993, 1090, float('nan')):
+            with self.assertRaises(EvidenceError):
+                Platform.identify([dict(new, created=suspect), rows[1]], ['history-A'], 1, 999)

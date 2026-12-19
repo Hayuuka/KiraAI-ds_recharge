@@ -210,11 +210,11 @@ class DeepSeekRecharge(BasePlugin):
             if len(known) != len(set(known)) or any(r['status'] not in {'Success','Cancelled','Failed'} for r in baseline):
                 raise PlatformError('other_platform_order_or_unknown_state')
             before = await self.platform.balance()
-            self.ledger.submitting(oid,before,known)
+            submitted_at = self.ledger.submitting(oid,before,known)
             submitted = True
             result = await self.platform.browser('submit',amount=amount)
             rows = await self.platform.browser('history')
-            row = self.platform.identify(rows,known,amount)
+            row = self.platform.identify(rows,known,amount,submitted_at)
             self.ledger.bind(oid,row['id'])
             if row['status'] != 'In progress':
                 raise PlatformError('order_not_payable')
@@ -260,7 +260,7 @@ class DeepSeekRecharge(BasePlugin):
                     rows = await self.platform.browser('history')
                     if o['phase']=='submitting':
                         try:
-                            row = self.platform.identify(rows,json.loads(o['history_before']),o['amount'])
+                            row = self.platform.identify(rows,json.loads(o['history_before']),o['amount'],o['expires']-900)
                         except Exception as exc:
                             raise PlatformError('submit_outcome_unbound') from exc
                         self.ledger.bind(o['id'],row['id'])
